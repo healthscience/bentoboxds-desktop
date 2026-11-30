@@ -73,11 +73,10 @@ jobs:
       - name: Install root dependencies
         run: npm install
 
-      - name: Install and configure HOP dependencies
+      - name: Install and rebuild HOP dependencies
+        working-directory: ./hop
         run: |
-          cd hop
-          npm install
-          npm install-scripts approve --all
+          npm install --foreground-scripts
           npm rebuild
 
       - name: Install renderer dependencies
@@ -88,10 +87,15 @@ jobs:
         working-directory: ./models-hop
         run: npm install
 
+      - name: Verify HOP and models-hop source layout
+        run: |
+          test -f hop/src/index.js || { echo "Error: hop/src/index.js is missing before packaging."; exit 1; }
+          test -d models-hop || { echo "Error: models-hop directory is missing before packaging."; exit 1; }
+
       - name: Prepare MAS Entitlements
         run: |
           mkdir -p build
-          
+
           # Create main app sandbox entitlements
           cat << 'EOF' > build/entitlements.mas.plist
           <?xml version="1.0" encoding="UTF-8"?>
@@ -109,7 +113,7 @@ jobs:
             </dict>
           </plist>
           EOF
-          
+
           # Create helper process inheritance entitlements
           cat << 'EOF' > build/entitlements.mas.inherit.plist
           <?xml version="1.0" encoding="UTF-8"?>
@@ -128,11 +132,11 @@ jobs:
         run: |
           mkdir -p build
           echo "${{ secrets.PROVISIONING_PROFILE_BASE64 }}" | base64 -D > build/embedded.provisionprofile
-          
+
           # Diagnostic inspection
           echo "Checking decoded file size..."
           ls -la build/embedded.provisionprofile
-          
+
           echo "Checking file header..."
           head -c 30 build/embedded.provisionprofile
           echo ""
@@ -156,6 +160,27 @@ jobs:
           CSC_INSTALLER_LINK: ${{ secrets.CSC_INSTALLER_LINK }}
           CSC_INSTALLER_KEY_PASSWORD: ${{ secrets.CSC_INSTALLER_KEY_PASSWORD }}
 
+      - name: Verify Bundled Resources inside Built .app
+        run: |
+          APP_PATH=$(find dist -maxdepth 3 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: No .app bundle found in dist/"
+            exit 1
+          fi
+          echo "Inspecting $APP_PATH/Contents/Resources..."
+          ls -la "$APP_PATH/Contents/Resources"
+
+          if [ ! -f "$APP_PATH/Contents/Resources/hop/src/index.js" ]; then
+            echo "Error: Contents/Resources/hop/src/index.js is missing from the built .app. Check extraResources in electron-builder config."
+            exit 1
+          fi
+
+          if [ ! -d "$APP_PATH/Contents/Resources/models-hop" ]; then
+            echo "Error: Contents/Resources/models-hop is missing from the built .app. Check extraResources in electron-builder config."
+            exit 1
+          fi
+          echo "Verified hop/src/index.js and models-hop inside $APP_PATH/Contents/Resources."
+
       - name: Identify Build Artifact
         if: startsWith(github.ref, 'refs/tags/')
         id: artifact
@@ -175,14 +200,14 @@ jobs:
         with:
           app-path: ${{ steps.artifact.outputs.path }}
           app-type: 'macos'
-          backend: 'altool' 
+          backend: 'altool'
           issuer-id: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           api-key-id: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           api-private-key: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
 
       - name: Release
-        uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.pkg
