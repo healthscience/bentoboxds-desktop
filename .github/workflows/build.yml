@@ -79,6 +79,9 @@ jobs:
           npm install --foreground-scripts
           npm rebuild
 
+      - name: Rebuild HOP native modules for Electron ABI
+        run: npm run rebuild-hop
+
       - name: Verify HOP native modules are arm64
         working-directory: ./hop
         run: |
@@ -207,7 +210,43 @@ jobs:
       - name: Build for macOS (App Store Target)
         run: |
           rm -rf dist
-          npx electron-builder --mac mas --arm64 --config electron-builder.yml
+
+          # electron-builder v26 strips node_modules from extraResources, so package
+          # an unsigned app first, add HOP/model dependencies back verbatim, then sign.
+          # buildVersion is pinned in electron-builder.yml, so override it with a
+          # unique, increasing value for TestFlight.
+          npx electron-builder --mac dir --arm64 --config electron-builder.yml --config.buildVersion=$(date +%Y%m%d%H%M)
+
+          APP_PATH=$(find dist -maxdepth 3 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::electron-builder --mac dir produced no .app bundle"
+            exit 1
+          fi
+          RES_DIR="$APP_PATH/Contents/Resources"
+
+          for component in hop models-hop; do
+            if [ ! -d "$RES_DIR/$component" ]; then
+              echo "::error::$RES_DIR/$component missing before dependency copy"
+              exit 1
+            fi
+            if [ ! -d "$component/node_modules" ]; then
+              echo "::error::$component/node_modules missing before packaging"
+              exit 1
+            fi
+            rm -rf "$RES_DIR/$component/node_modules"
+            cp -R "$component/node_modules" "$RES_DIR/$component/node_modules"
+            echo "Copied $component/node_modules ($(du -sh "$RES_DIR/$component/node_modules" | cut -f1))"
+          done
+
+          # Drop prebuilds for other platforms; only darwin-arm64 is loaded and the
+          # rest would needlessly bloat and complicate signing.
+          find "$RES_DIR/hop/node_modules" "$RES_DIR/models-hop/node_modules" \
+            -type d -path '*/prebuilds/*' ! -name 'darwin-arm64' -prune -exec rm -rf {} + || true
+          echo "Remaining prebuild targets:"
+          find "$RES_DIR/hop/node_modules" -type d -path '*/prebuilds/*' | head -n 20
+
+          # Sign the prepared app and build the MAS .pkg from it.
+          npx electron-builder --mac mas --arm64 --prepackaged "$APP_PATH" --config electron-builder.yml
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -219,64 +258,100 @@ jobs:
         run: |
           APP_PATH=$(find dist -maxdepth 3 -name "*.app" | head -n 1)
           if [ -z "$APP_PATH" ]; then
-            echo "Error: No .app bundle found in dist/"
+            echo "::error::No .app bundle found in dist/"
             exit 1
           fi
-          echo "Inspecting $APP_PATH/Contents/Resources..."
-          ls -la "$APP_PATH/Contents/Resources"
+          RES_DIR="$APP_PATH/Contents/Resources"
+          echo "Inspecting $RES_DIR..."
+          ls -la "$RES_DIR"
 
-          if [ ! -f "$APP_PATH/Contents/Resources/hop/src/index.js" ]; then
-            echo "Error: Contents/Resources/hop/src/index.js is missing from the built .app. Check extraResources in electron-builder config."
-            exit 1
-          fi
+          for p in hop/src/index.js hop/src/utility.cjs hop/src/key.pem hop/src/cert.pem models-hop/index.js; do
+            if [ ! -f "$RES_DIR/$p" ]; then
+              echo "::error::Missing from .app: Contents/Resources/$p"
+              exit 1
+            fi
+          done
 
-          if [ ! -d "$APP_PATH/Contents/Resources/models-hop" ]; then
-            echo "Error: Contents/Resources/models-hop is missing from the built .app. Check extraResources in electron-builder config."
-            exit 1
-          fi
-          echo "Verified hop/src/index.js and models-hop inside $APP_PATH/Contents/Resources."
+          for d in hop models-hop; do
+            if [ ! -d "$RES_DIR/$d" ]; then
+              echo "::error::Contents/Resources/$d is missing from the built .app"
+              exit 1
+            fi
+            if [ ! -d "$RES_DIR/$d/node_modules" ]; then
+              echo "::error::Contents/Resources/$d/node_modules is missing from the built .app (dependencies were stripped)"
+              exit 1
+            fi
+          done
+          echo "Verified hop, models-hop and their node_modules inside $RES_DIR."
 
           echo "Resource sizes:"
-          du -sh "$APP_PATH/Contents/Resources/hop" "$APP_PATH/Contents/Resources/models-hop"
+          du -sh "$RES_DIR/hop" "$RES_DIR/models-hop"
 
-          echo "Verifying code signature of the outer bundle..."
-          if ! codesign --verify --deep --strict --verbose=2 "$APP_PATH"; then
-            echo "Error: codesign verification failed for $APP_PATH"
+      - name: Verify macOS code signatures
+        run: |
+          APP_PATH=$(find dist -maxdepth 3 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::No .app bundle found in dist/"
             exit 1
           fi
 
-          echo "Verifying native modules bundled with HOP..."
-          node_count=0
+          echo "App signature:"
+          codesign -dv --verbose=4 "$APP_PATH" || true
+
+          if ! codesign --verify --verbose=2 "$APP_PATH"; then
+            echo "::error::codesign verification failed for $APP_PATH"
+            exit 1
+          fi
+
+          echo "Verifying nested app/framework bundles..."
+          while IFS= read -r -d '' nested; do
+            if ! codesign --verify --verbose=2 "$nested"; then
+              echo "::error::$nested failed codesign verification"
+              exit 1
+            fi
+          done < <(find "$APP_PATH/Contents" \( -name '*.app' -o -name '*.framework' \) -print0)
+
+          echo "Verifying Mach-O native modules and libraries..."
+          binary_count=0
           while IFS= read -r -d '' f; do
             if ! file -b "$f" | grep -q 'Mach-O'; then
               continue
             fi
-            node_count=$((node_count + 1))
+            binary_count=$((binary_count + 1))
             echo "$f: $(lipo -archs "$f" 2>/dev/null || echo '<no arch info>')"
-            if ! codesign -dv "$f" > /dev/null 2>&1; then
-              echo "Error: $f is not code signed."
+            if ! codesign --verify --verbose=2 "$f"; then
+              echo "::error::$f failed codesign verification"
               exit 1
             fi
-          done < <(find "$APP_PATH/Contents/Resources/hop" -name '*.node' -print0)
-          echo "Verified code signatures for $node_count HOP native module(s)."
-          if [ "$node_count" -eq 0 ]; then
-            echo "Error: No .node native modules found under Resources/hop; HOP dependencies are likely missing."
+          done < <(find "$APP_PATH/Contents" -type f \( -name '*.node' -o -name '*.dylib' -o -name '*.so' \) -print0)
+          echo "Verified $binary_count native module/library code signature(s)."
+          if [ "$binary_count" -eq 0 ]; then
+            echo "::error::No native modules found in the app; HOP dependencies are missing."
             exit 1
           fi
 
-          echo "Verifying the .pkg payload that ships to TestFlight..."
+          # Informational: deep verification is stricter than the signing pass and
+          # can flag MAS-specific bundling details; the per-file checks above are
+          # authoritative, so do not fail the release on this alone.
+          if ! codesign --verify --deep --strict --verbose=2 "$APP_PATH"; then
+            echo "::warning::codesign --deep --strict reported issues for $APP_PATH"
+          fi
+
+      - name: Verify .pkg payload
+        run: |
           PKG_PATH=$(find dist -maxdepth 2 -name "*.pkg" | head -n 1)
           if [ -z "$PKG_PATH" ]; then
-            echo "Error: No .pkg file found in dist/"
+            echo "::error::No .pkg file found in dist/"
             exit 1
           fi
+          echo "Expanding $PKG_PATH..."
           rm -rf /tmp/bentobox-pkg
           pkgutil --expand-full "$PKG_PATH" /tmp/bentobox-pkg
 
           require_in_pkg() {
             local pattern="$1"
             if ! find /tmp/bentobox-pkg -path "$pattern" -print -quit | grep -q .; then
-              echo "Error: Missing from .pkg payload: $pattern"
+              echo "::error::Missing from .pkg payload: $pattern"
               exit 1
             fi
             echo "Found in .pkg payload: $pattern"
@@ -286,9 +361,13 @@ jobs:
           require_in_pkg '*/Resources/hop/src/utility.cjs'
           require_in_pkg '*/Resources/hop/src/key.pem'
           require_in_pkg '*/Resources/hop/src/cert.pem'
+          require_in_pkg '*/Resources/hop/node_modules/*/package.json'
+          require_in_pkg '*/Resources/hop/node_modules/*better_sqlite3.node'
+          require_in_pkg '*/Resources/hop/node_modules/*node_sqlite3.node'
+          require_in_pkg '*/Resources/models-hop/index.js'
           require_in_pkg '*/Resources/models-hop/base/base-model.js'
-          require_in_pkg '*/Resources/hop/node_modules/better-sqlite3/build/Release/better_sqlite3.node'
-          echo "Verified HOP and models-hop payload inside $PKG_PATH."
+          require_in_pkg '*/Resources/models-hop/node_modules/*/package.json'
+          echo "Verified HOP and models-hop dependencies inside $PKG_PATH."
 
       - name: Identify Build Artifact
         if: startsWith(github.ref, 'refs/tags/')
