@@ -82,34 +82,54 @@ jobs:
       - name: Verify HOP native modules are arm64
         working-directory: ./hop
         run: |
-          check_arch() {
-            local bad=0
-            local count=0
-            while IFS= read -r -d '' f; do
-              count=$((count + 1))
-              echo "$f: $(lipo -archs "$f" 2>/dev/null || echo '<no arch info>')"
-              archs=$(lipo -archs "$f" 2>/dev/null || true)
-              case " $archs " in
-                *" arm64 "*|*" arm64e "*) ;;
-                *) bad=1 ;;
-              esac
-            done < <(find node_modules -name '*.node' -print0)
-            echo "Found $count .node file(s) under hop/node_modules"
-            if [ "$count" -eq 0 ]; then
-              return 1
-            fi
-            return $bad
+          failures=0
+          checked=0
+
+          check_file() {
+            local f="$1"
+            local archs
+            archs=$(lipo -archs "$f" 2>/dev/null || true)
+            echo "$f: ${archs:-<no arch info>}"
+            checked=$((checked + 1))
+            case " $archs " in
+              *" arm64 "*) ;;
+              *)
+                echo "::error::$f does not contain an arm64 slice"
+                failures=$((failures + 1))
+                ;;
+            esac
           }
 
-          if ! check_arch; then
+          check_runtime_modules() {
+            # node-gyp build outputs loaded on darwin-arm64
+            while IFS= read -r -d '' f; do
+              check_file "$f"
+            done < <(find node_modules -name '*.node' -not -path '*/prebuilds/*' -print0)
+            # prebuildify packages ship every platform; only darwin-arm64 is loaded here
+            while IFS= read -r -d '' f; do
+              check_file "$f"
+            done < <(find node_modules -path '*/prebuilds/darwin-arm64/*' -name '*.node' -print0)
+          }
+
+          check_runtime_modules
+
+          if [ "$checked" -eq 0 ]; then
+            echo "Error: no runtime .node files found under hop/node_modules."
+            exit 1
+          fi
+
+          if [ "$failures" -ne 0 ]; then
             echo "Native modules are missing or not arm64; rebuilding better-sqlite3 and sqlite3 from source..."
             npm rebuild better-sqlite3 sqlite3 --build-from-source --foreground-scripts
-            if ! check_arch; then
+            failures=0
+            checked=0
+            check_runtime_modules
+            if [ "$failures" -ne 0 ]; then
               echo "Error: native modules under hop/node_modules still lack arm64 slices."
               exit 1
             fi
           fi
-          echo "All HOP native modules contain arm64 slices."
+          echo "Verified arm64 slices for $checked runtime native module file(s)."
 
       - name: Install renderer dependencies
         working-directory: ./src/renderer
@@ -228,6 +248,9 @@ jobs:
           echo "Verifying native modules bundled with HOP..."
           node_count=0
           while IFS= read -r -d '' f; do
+            if ! file -b "$f" | grep -q 'Mach-O'; then
+              continue
+            fi
             node_count=$((node_count + 1))
             echo "$f: $(lipo -archs "$f" 2>/dev/null || echo '<no arch info>')"
             if ! codesign -dv "$f" > /dev/null 2>&1; then
