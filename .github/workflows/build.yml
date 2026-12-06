@@ -50,25 +50,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: hop/node_modules
-          key: ${{ runner.os }}-hop-${{ hashFiles('hop/package-lock.json', 'hop/package.json') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-hop-${{ hashFiles('hop/package-lock.json', 'hop/package.json') }}
           restore-keys: |
-            ${{ runner.os }}-hop-
+            ${{ runner.os }}-${{ runner.arch }}-hop-
 
       - name: Cache renderer node_modules
         uses: actions/cache@v4
         with:
           path: src/renderer/node_modules
-          key: ${{ runner.os }}-renderer-${{ hashFiles('src/renderer/package-lock.json', 'src/renderer/package.json') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-renderer-${{ hashFiles('src/renderer/package-lock.json', 'src/renderer/package.json') }}
           restore-keys: |
-            ${{ runner.os }}-renderer-
+            ${{ runner.os }}-${{ runner.arch }}-renderer-
 
       - name: Cache models-hop node_modules
         uses: actions/cache@v4
         with:
           path: models-hop/node_modules
-          key: ${{ runner.os }}-models-${{ hashFiles('models-hop/package-lock.json', 'models-hop/package.json') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-models-${{ hashFiles('models-hop/package-lock.json', 'models-hop/package.json') }}
           restore-keys: |
-            ${{ runner.os }}-models-
+            ${{ runner.os }}-${{ runner.arch }}-models-
 
       - name: Install root dependencies
         run: npm install
@@ -78,6 +78,38 @@ jobs:
         run: |
           npm install --foreground-scripts
           npm rebuild
+
+      - name: Verify HOP native modules are arm64
+        working-directory: ./hop
+        run: |
+          check_arch() {
+            local bad=0
+            local count=0
+            while IFS= read -r -d '' f; do
+              count=$((count + 1))
+              echo "$f: $(lipo -archs "$f" 2>/dev/null || echo '<no arch info>')"
+              archs=$(lipo -archs "$f" 2>/dev/null || true)
+              case " $archs " in
+                *" arm64 "*|*" arm64e "*) ;;
+                *) bad=1 ;;
+              esac
+            done < <(find node_modules -name '*.node' -print0)
+            echo "Found $count .node file(s) under hop/node_modules"
+            if [ "$count" -eq 0 ]; then
+              return 1
+            fi
+            return $bad
+          }
+
+          if ! check_arch; then
+            echo "Native modules are missing or not arm64; rebuilding better-sqlite3 and sqlite3 from source..."
+            npm rebuild better-sqlite3 sqlite3 --build-from-source --foreground-scripts
+            if ! check_arch; then
+              echo "Error: native modules under hop/node_modules still lack arm64 slices."
+              exit 1
+            fi
+          fi
+          echo "All HOP native modules contain arm64 slices."
 
       - name: Install renderer dependencies
         working-directory: ./src/renderer
@@ -90,6 +122,7 @@ jobs:
       - name: Verify HOP and models-hop source layout
         run: |
           test -f hop/src/index.js || { echo "Error: hop/src/index.js is missing before packaging."; exit 1; }
+          test -f hop/src/utility.cjs || { echo "Error: hop/src/utility.cjs is missing before packaging."; exit 1; }
           test -d models-hop || { echo "Error: models-hop directory is missing before packaging."; exit 1; }
 
       - name: Prepare MAS Entitlements
@@ -152,7 +185,9 @@ jobs:
         run: npm run electron:build
 
       - name: Build for macOS (App Store Target)
-        run: npx electron-builder --mac mas
+        run: |
+          rm -rf dist
+          npx electron-builder --mac mas --arm64 --config electron-builder.yml
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -181,10 +216,62 @@ jobs:
           fi
           echo "Verified hop/src/index.js and models-hop inside $APP_PATH/Contents/Resources."
 
+          echo "Resource sizes:"
+          du -sh "$APP_PATH/Contents/Resources/hop" "$APP_PATH/Contents/Resources/models-hop"
+
+          echo "Verifying code signature of the outer bundle..."
+          if ! codesign --verify --deep --strict --verbose=2 "$APP_PATH"; then
+            echo "Error: codesign verification failed for $APP_PATH"
+            exit 1
+          fi
+
+          echo "Verifying native modules bundled with HOP..."
+          node_count=0
+          while IFS= read -r -d '' f; do
+            node_count=$((node_count + 1))
+            echo "$f: $(lipo -archs "$f" 2>/dev/null || echo '<no arch info>')"
+            if ! codesign -dv "$f" > /dev/null 2>&1; then
+              echo "Error: $f is not code signed."
+              exit 1
+            fi
+          done < <(find "$APP_PATH/Contents/Resources/hop" -name '*.node' -print0)
+          echo "Verified code signatures for $node_count HOP native module(s)."
+          if [ "$node_count" -eq 0 ]; then
+            echo "Error: No .node native modules found under Resources/hop; HOP dependencies are likely missing."
+            exit 1
+          fi
+
+          echo "Verifying the .pkg payload that ships to TestFlight..."
+          PKG_PATH=$(find dist -maxdepth 2 -name "*.pkg" | head -n 1)
+          if [ -z "$PKG_PATH" ]; then
+            echo "Error: No .pkg file found in dist/"
+            exit 1
+          fi
+          rm -rf /tmp/bentobox-pkg
+          pkgutil --expand-full "$PKG_PATH" /tmp/bentobox-pkg
+
+          require_in_pkg() {
+            local pattern="$1"
+            if ! find /tmp/bentobox-pkg -path "$pattern" -print -quit | grep -q .; then
+              echo "Error: Missing from .pkg payload: $pattern"
+              exit 1
+            fi
+            echo "Found in .pkg payload: $pattern"
+          }
+
+          require_in_pkg '*/Resources/hop/src/index.js'
+          require_in_pkg '*/Resources/hop/src/utility.cjs'
+          require_in_pkg '*/Resources/hop/src/key.pem'
+          require_in_pkg '*/Resources/hop/src/cert.pem'
+          require_in_pkg '*/Resources/models-hop/base/base-model.js'
+          require_in_pkg '*/Resources/hop/node_modules/better-sqlite3/build/Release/better_sqlite3.node'
+          echo "Verified HOP and models-hop payload inside $PKG_PATH."
+
       - name: Identify Build Artifact
         if: startsWith(github.ref, 'refs/tags/')
         id: artifact
         run: |
+          APP_PATH=$(find dist -maxdepth 3 -name "*.app" | head -n 1)
           echo "Searching for .pkg file..."
           PKG_PATH=$(find dist -maxdepth 2 -name "*.pkg" | head -n 1)
           if [ -z "$PKG_PATH" ]; then
@@ -192,6 +279,15 @@ jobs:
             exit 1
           fi
           echo "Found artifact: $PKG_PATH"
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: No .app bundle found in dist/"
+            exit 1
+          fi
+          SHORT_VERSION=$(defaults read "$APP_PATH/Contents/Info.plist" CFBundleShortVersionString)
+          BUNDLE_VERSION=$(defaults read "$APP_PATH/Contents/Info.plist" CFBundleVersion)
+          echo "CFBundleShortVersionString: $SHORT_VERSION (package.json: ${{ steps.version.outputs.VERSION }})"
+          echo "CFBundleVersion: $BUNDLE_VERSION"
+          shasum -a 256 "$PKG_PATH"
           echo "path=$PKG_PATH" >> $GITHUB_OUTPUT
 
       - name: Upload to TestFlight

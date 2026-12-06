@@ -3,7 +3,7 @@ import log from 'electron-log'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
-import { app, shell, protocol, BrowserWindow, ipcMain } from 'electron'
+import { app, shell, protocol, BrowserWindow, ipcMain, utilityProcess, dialog } from 'electron'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { fork } from 'child_process'
 
@@ -12,20 +12,12 @@ const tempLocation = isDev
   ? path.join(__dirname, '../../') 
   : process.resourcesPath
 
-// Check if hop models has been setup i.e. first time use
-let modelsHopName = os.platform() === 'win32' ? 'hop-models' : '.hop-models'
-let modelsHopPath = path.join(os.homedir(), modelsHopName)
+// process.mas is only true for Mac App Store builds, where raw child_process.fork
+// is unreliable under the App Sandbox. utilityProcess is Electron's supported helper.
+const useUtilityProcess = process.mas === true
 
-if (!fs.existsSync(modelsHopPath)) {
-  let modelsInstall = path.join(tempLocation, './models-hop')
-  fs.cp(modelsInstall, modelsHopPath, { recursive: true }, (err) => {
-    if (err) {
-      console.error(err)
-    }
-  })
-} else {
-  log.info(`${modelsHopName} folder already exists`)
-}
+let hopChild = null
+let hopFailureDialogShown = false
 
 // Scheme must be registered before the app is ready
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { secure: true, standard: true } }])
@@ -34,34 +26,135 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { secure: tru
 app.commandLine.appendSwitch('ignore-certificate-errors')
 app.commandLine.appendSwitch('allow-insecure-localhost')
 
-// Start HOP child process
-log.info('Temp Location:', tempLocation)
-const hopScriptPath = path.join(tempLocation, 'hop', 'src', 'index.js')
-log.info('Launching HOP from:', hopScriptPath)
-
-const child = fork(hopScriptPath, [], {
-  silent: true
-})
-
-child.on('error', (err) => {
-  log.error('Child process error:', err)
-})
-
-child.on('exit', (code, signal) => {
-  log.info(`Child process exited with code ${code} and signal ${signal}`)
-})
-
-if (child.stdout) {
-  child.stdout.on('data', (data) => {
-    log.info(`Child stdout: ${data}`)
-  })
+function logStartupDiagnostics() {
+  log.info('Resources path:', process.resourcesPath)
+  log.info('Exec path:', process.execPath)
+  log.info('userData path:', app.getPath('userData'))
+  const expectedPaths = [
+    path.join(tempLocation, 'hop', 'src', 'index.js'),
+    path.join(tempLocation, 'hop', 'src', 'utility.cjs'),
+    path.join(tempLocation, 'hop', 'src', 'key.pem'),
+    path.join(tempLocation, 'hop', 'src', 'cert.pem'),
+    path.join(tempLocation, 'models-hop')
+  ]
+  for (const expectedPath of expectedPaths) {
+    log.info(`${expectedPath} exists: ${fs.existsSync(expectedPath)}`)
+  }
 }
 
-if (child.stderr) {
-  child.stderr.on('data', (data) => {
-    log.error(`Child stderr: ${data.toString()}`)
-    console.error(`Child stderr: ${data.toString()}`)
+// First-run setup of models-hop. Keep the folder name identical to the one used
+// by models-hop itself (os.homedir()/hop-models), otherwise the copied models are
+// never found on macOS/Linux.
+async function prepareModels() {
+  const modelsHopPath = path.join(os.homedir(), 'hop-models')
+  if (fs.existsSync(modelsHopPath)) {
+    log.info('hop-models folder already exists at', modelsHopPath)
+    return
+  }
+  const modelsInstall = path.join(tempLocation, 'models-hop')
+  log.info(`Copying models from ${modelsInstall} to ${modelsHopPath}`)
+  try {
+    await fs.promises.cp(modelsInstall, modelsHopPath, { recursive: true })
+    log.info('hop-models copied successfully to', modelsHopPath)
+  } catch (err) {
+    log.error('Failed to copy hop-models:', err)
+  }
+}
+
+function attachHopLogging(child) {
+  if (child.stdout) {
+    child.stdout.on('data', (data) => {
+      log.info(`HOP stdout: ${data}`)
+    })
+  }
+  if (child.stderr) {
+    child.stderr.on('data', (data) => {
+      log.error(`HOP stderr: ${data.toString()}`)
+      console.error(`HOP stderr: ${data.toString()}`)
+    })
+  }
+}
+
+function showHopFailureDialog(code) {
+  if (!process.mas || hopFailureDialogShown) return
+  hopFailureDialogShown = true
+  const logPath = log.transports.file.getFile().path
+  dialog.showErrorBox(
+    'HOP failed to start',
+    `The HOP backend exited with code ${code}. Logs: ${logPath}`
+  )
+}
+
+function onHopExit(child, code, signal) {
+  const message = `HOP child exited with code ${code} and signal ${signal}`
+  if (code === 0 || code === null) {
+    log.info(message)
+  } else {
+    log.error(message)
+  }
+  const wasCurrent = hopChild === child
+  if (wasCurrent) {
+    hopChild = null
+  }
+  if (wasCurrent && code !== 0) {
+    showHopFailureDialog(code)
+  }
+}
+
+function stopHop() {
+  if (!hopChild) return
+  const child = hopChild
+  hopChild = null
+  try {
+    child.kill()
+  } catch (err) {
+    log.error('Failed to stop HOP child:', err)
+  }
+}
+
+function startHop() {
+  stopHop()
+
+  const hopScriptPath = path.join(tempLocation, 'hop', 'src', 'index.js')
+  const entryPath = useUtilityProcess
+    ? path.join(tempLocation, 'hop', 'src', 'utility.cjs')
+    : hopScriptPath
+
+  log.info(`Launching HOP from: ${entryPath} (utilityProcess: ${useUtilityProcess})`)
+
+  if (useUtilityProcess) {
+    let child
+    try {
+      child = utilityProcess.fork(entryPath, [], {
+        serviceName: 'hop',
+        stdio: 'pipe'
+      })
+    } catch (err) {
+      log.error('Failed to fork HOP via utilityProcess:', err)
+      showHopFailureDialog(-1)
+      return
+    }
+    child.on('spawn', () => {
+      log.info('HOP utilityProcess spawned with pid', child.pid)
+    })
+    child.on('exit', (code) => onHopExit(child, code, undefined))
+    hopChild = child
+    attachHopLogging(child)
+    return
+  }
+
+  const child = fork(hopScriptPath, [], {
+    silent: true
   })
+
+  child.on('error', (err) => {
+    log.error('Child process error:', err)
+  })
+
+  child.on('exit', (code, signal) => onHopExit(child, code, signal))
+
+  hopChild = child
+  attachHopLogging(child)
 }
 
 function createWindow() {
@@ -81,8 +174,6 @@ function createWindow() {
       additionalArguments: ['--ignore-certificate-errors', '--allow-insecure-localhost']
     }
   })
-
-  mainWindow.webContents.openDevTools()
 
   mainWindow.webContents.on('certificate-error', (event, url, error, certificate, callback) => {
     event.preventDefault()
@@ -108,6 +199,10 @@ function createWindow() {
 app.whenReady().then(() => {
   electronApp.setAppUserModelId('com.electron')
 
+  logStartupDiagnostics()
+  prepareModels()
+  startHop()
+
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
   })
@@ -126,35 +221,8 @@ app.whenReady().then(() => {
 
 ipcMain.on('message-from-vue', (event, arg) => {
   log.info('Message from Vue:', arg)
-  log.info('Restarting HOP from tempLocation:', tempLocation)
-  
-  const restartPath = path.join(tempLocation, 'hop', 'src', 'index.js')
-  log.info('Restart path:', restartPath)
-
-  const restartChild = fork(restartPath, [], {
-    silent: true
-  })
-
-  restartChild.on('error', (err) => {
-    log.error('Restarted child process error:', err)
-  })
-
-  restartChild.on('exit', (code, signal) => {
-    log.info(`Restarted child process exited with code ${code} and signal ${signal}`)
-  })
-
-  if (restartChild.stdout) {
-    restartChild.stdout.on('data', (data) => {
-      log.info(`Restarted Child stdout: ${data}`)
-    })
-  }
-
-  if (restartChild.stderr) {
-    restartChild.stderr.on('data', (data) => {
-      log.error(`Restarted Child stderr: ${data.toString()}`)
-    })
-  }
-
+  log.info('Restarting HOP')
+  startHop()
   event.reply('message-from-main', 'Message received in main process')
 })
 
