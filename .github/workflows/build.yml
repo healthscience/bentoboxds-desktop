@@ -374,22 +374,25 @@ jobs:
         id: artifact
         run: |
           APP_PATH=$(find dist -maxdepth 3 -name "*.app" | head -n 1)
-          echo "Searching for .pkg file..."
           PKG_PATH=$(find dist -maxdepth 2 -name "*.pkg" | head -n 1)
           if [ -z "$PKG_PATH" ]; then
-            echo "Error: No .pkg file found in dist/"
+            echo "::error::No .pkg file found in dist/"
             exit 1
           fi
-          echo "Found artifact: $PKG_PATH"
           if [ -z "$APP_PATH" ]; then
-            echo "Error: No .app bundle found in dist/"
+            echo "::error::No .app bundle found in dist/"
             exit 1
           fi
-          SHORT_VERSION=$(defaults read "$APP_PATH/Contents/Info.plist" CFBundleShortVersionString)
-          BUNDLE_VERSION=$(defaults read "$APP_PATH/Contents/Info.plist" CFBundleVersion)
-          echo "CFBundleShortVersionString: $SHORT_VERSION (package.json: ${{ steps.version.outputs.VERSION }})"
-          echo "CFBundleVersion: $BUNDLE_VERSION"
-          shasum -a 256 "$PKG_PATH"
+          echo "Found app: $APP_PATH"
+          echo "Found artifact: $PKG_PATH"
+
+          PLIST="$APP_PATH/Contents/Info.plist"
+          SHORT_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null || true)
+          BUNDLE_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST" 2>/dev/null || true)
+          echo "CFBundleShortVersionString: ${SHORT_VERSION:-<unknown>} (package.json: ${{ steps.version.outputs.VERSION }})"
+          echo "CFBundleVersion: ${BUNDLE_VERSION:-<unknown>}"
+
+          echo "SHA256: $(openssl dgst -sha256 "$PKG_PATH" | awk '{print $NF}')"
           echo "path=$PKG_PATH" >> $GITHUB_OUTPUT
 
       - name: Upload to TestFlight
