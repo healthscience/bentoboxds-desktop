@@ -3,6 +3,7 @@ import log from 'electron-log'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
+import net from 'net'
 import { app, shell, protocol, BrowserWindow, ipcMain, utilityProcess, dialog } from 'electron'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { fork } from 'child_process'
@@ -12,9 +13,11 @@ const tempLocation = isDev
   ? path.join(__dirname, '../../') 
   : process.resourcesPath
 
-// process.mas is only true for Mac App Store builds, where raw child_process.fork
-// is unreliable under the App Sandbox. utilityProcess is Electron's supported helper.
-const useUtilityProcess = process.mas === true
+// Always use utilityProcess on macOS so local builds match TestFlight (mas)
+const useUtilityProcess = process.platform === 'darwin'
+
+// Update this if your HOP WebSocket/HTTP server listens on a different port
+const HOP_PORT = 9888
 
 let hopChild = null
 let hopFailureDialogShown = false
@@ -120,41 +123,79 @@ function startHop() {
     ? path.join(tempLocation, 'hop', 'src', 'utility.cjs')
     : hopScriptPath
 
+  // Ensure a writable working directory inside macOS sandbox / userData
+  const hopWorkingDir = app.getPath('userData')
+
   log.info(`Launching HOP from: ${entryPath} (utilityProcess: ${useUtilityProcess})`)
 
   if (useUtilityProcess) {
-    let child
     try {
-      child = utilityProcess.fork(entryPath, [], {
+      const child = utilityProcess.fork(entryPath, [], {
         serviceName: 'hop',
+        cwd: hopWorkingDir,
         stdio: 'pipe'
       })
+      child.on('spawn', () => log.info('HOP utilityProcess spawned with pid', child.pid))
+      child.on('exit', (code) => onHopExit(child, code, undefined))
+      hopChild = child
+      attachHopLogging(child)
     } catch (err) {
       log.error('Failed to fork HOP via utilityProcess:', err)
       showHopFailureDialog(-1)
-      return
     }
-    child.on('spawn', () => {
-      log.info('HOP utilityProcess spawned with pid', child.pid)
-    })
-    child.on('exit', (code) => onHopExit(child, code, undefined))
-    hopChild = child
-    attachHopLogging(child)
     return
   }
 
   const child = fork(hopScriptPath, [], {
+    cwd: hopWorkingDir,
     silent: true
   })
 
-  child.on('error', (err) => {
-    log.error('Child process error:', err)
-  })
-
+  child.on('error', (err) => log.error('Child process error:', err))
   child.on('exit', (code, signal) => onHopExit(child, code, signal))
 
   hopChild = child
   attachHopLogging(child)
+}
+
+function waitForHopReady(port = HOP_PORT, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const startTime = Date.now()
+
+    function checkPort() {
+      const socket = new net.Socket()
+      socket.setTimeout(500)
+
+      socket.once('connect', () => {
+        socket.destroy()
+        log.info(`HOP is ready and listening on port ${port}`)
+        resolve(true)
+      })
+
+      socket.once('error', () => {
+        socket.destroy()
+        retry()
+      })
+
+      socket.once('timeout', () => {
+        socket.destroy()
+        retry()
+      })
+
+      socket.connect(port, '127.0.0.1')
+    }
+
+    function retry() {
+      if (Date.now() - startTime >= timeoutMs) {
+        log.warn(`Timed out waiting for HOP on port ${port} after ${timeoutMs}ms; opening window anyway.`)
+        resolve(false)
+      } else {
+        setTimeout(checkPort, 250)
+      }
+    }
+
+    checkPort()
+  })
 }
 
 function createWindow() {
@@ -196,12 +237,13 @@ function createWindow() {
   }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   electronApp.setAppUserModelId('com.electron')
 
   logStartupDiagnostics()
-  prepareModels()
+  await prepareModels()
   startHop()
+  await waitForHopReady()
 
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
@@ -219,11 +261,19 @@ app.whenReady().then(() => {
   })
 })
 
-ipcMain.on('message-from-vue', (event, arg) => {
+ipcMain.on('message-from-vue', async (event, arg) => {
   log.info('Message from Vue:', arg)
-  log.info('Restarting HOP')
-  startHop()
+  const shouldRestart = !hopChild || arg === 'restart-hop'
+  if (shouldRestart) {
+    log.info('Starting/Restarting HOP')
+    startHop()
+    await waitForHopReady()
+  }
   event.reply('message-from-main', 'Message received in main process')
+})
+
+app.on('before-quit', () => {
+  stopHop()
 })
 
 app.on('window-all-closed', () => {

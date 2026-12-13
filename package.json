@@ -19,7 +19,10 @@
     "rebuild-hop": "node scripts/rebuild-native.js",
     "build:win": "npm run rebuild-hop && npm run electron:build && electron-builder --win --config",
     "build:linux": "npm run rebuild-hop && npm run electron:build && electron-builder --linux --config",
-    "build:mac": "npm run rebuild-hop && npm run electron:build && electron-builder --mac --config"
+    "build:mac": "npm run rebuild-hop && npm run electron:build && electron-builder --mac --config",
+    "build:mac:local": "npm run rebuild-hop && npm run electron:build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir --arm64 --config.mac.identity=null",
+    "build:mac:testflight": "npm run rebuild-hop && npm run electron:build && electron-builder --mac mas --arm64"
+
   },
   "dependencies": {
     "@cypress/vue": "^3.1.0",
@@ -28,12 +31,15 @@
     "@electron/remote": "^2.1.2",
     "@vuepic/vue-datepicker": "^8.6.0",
     "@vueuse/core": "^10.5.0",
+    "besearch-hop": "^0.1.2",
     "cannon-es": "^0.20.0",
     "chart.js": "^4.3.2",
     "chartjs-adapter-luxon": "^1.3.1",
     "electron-log": "^5.0.1",
     "electron-updater": "^6.1.1",
     "graphology": "^0.25.4",
+    "hop-crypto": "^0.1.7",
+    "hop-message": "^0.3.0",
     "luxon": "^3.4.4",
     "object-hash": "^3.0.0",
     "ol": "^9.2.2",
@@ -84,11 +90,15 @@
   "build": {
     "appId": "org.bentoboxds.app",
     "productName": "BentoBoxDS",
+    "afterPack": "./scripts/after-pack.cjs",
     "extraResources": [
       {
         "from": "hop",
         "to": "hop",
-        "filter": ["**/*"]
+        "filter": [
+          "**/*",
+          "node_modules/**/*"
+        ]
       },
       {
         "from": "models-hop",
@@ -100,7 +110,9 @@
       "target": [
         {
           "target": "mas",
-          "arch": ["arm64"]
+          "arch": [
+            "arm64"
+          ]
         }
       ],
       "icon": "build/icon.png",
@@ -110,5 +122,15 @@
       "entitlements": "build/entitlements.mas.plist",
       "entitlementsInherit": "build/entitlements.mas.inherit.plist"
     }
+  },
+  "allowScripts": {
+    "@swc/core": true,
+    "core-js": true,
+    "cypress": true,
+    "electron": true,
+    "electron-winstaller@5.4.0": true,
+    "esbuild": true,
+    "fsevents@2.3.3": true,
+    "vue-demi": true
   }
 }

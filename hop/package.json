@@ -61,12 +61,13 @@
     "vitest": "^3.1.1"
   },
   "allowScripts": {
-    "better-sqlite3@11.10.0": true,
-    "better-sqlite3@12.11.1": true,
     "bufferutil@4.1.0": true,
     "es5-ext@0.10.64": true,
-    "esbuild@0.28.2": true,
     "sqlite3@5.1.7": true,
-    "utf-8-validate@5.0.10": true
+    "utf-8-validate@5.0.10": true,
+    "better-sqlite3@12.10.0": true,
+    "esbuild@0.27.7": true,
+    "fsevents@2.3.3": true,
+    "better-sqlite3@11.10.0": true
   }
 }
